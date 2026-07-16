@@ -141,6 +141,27 @@ print(f"Got token in {elapsed}s: {token}")
 
 ---
 
+
+## Web Console
+
+Start the service, then open the built-in control panel in your browser:
+
+```bash
+python service.py
+```
+
+Open: [http://127.0.0.1:8191/](http://127.0.0.1:8191/)
+
+The console lets you:
+
+- set the service base URL
+- monitor `/health` (workers / active / queued)
+- submit `sitekey` + `siteurl` + `timeout`
+- copy returned tokens and reuse recent requests from local history
+
+Static files live in `web/` and are served by `service.py` at `GET /`.
+
+---
 ## API reference
 
 ### `POST /solve`
@@ -228,9 +249,11 @@ MAX_WORKERS=8 PORT=9000 python service.py
 
 ```
 EzSolver/
-├── solver.py      # Core solver — browser automation logic
-├── service.py     # HTTP API wrapper around the solver
-└── clientsend.py  # CLI client + importable helper for service.py
+├── solver.py      # Core solver - browser automation logic
+├── service.py     # HTTP API + static web console
+├── clientsend.py  # CLI client + importable helper for service.py
+└── web/
+    └── index.html # Browser console for config + solve calls
 ```
 
 ---

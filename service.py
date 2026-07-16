@@ -8,11 +8,16 @@ POST /solve
   Response:    {"token": "...", "elapsed": 4.23}
                {"error": "..."} on failure
 
+GET /
+GET /index.html  -> web console UI
+GET /health      -> service status
+
 
 made by ismoiloff
 """
 
 
+import mimetypes
 import os
 import platform
 import subprocess
@@ -21,6 +26,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 from typing import Optional
+from urllib.parse import unquote, urlparse
 import json
 
 from solver import solve
@@ -29,10 +35,13 @@ from solver import solve
 PORT = int(os.environ.get("PORT", 8191))
 # How many Chrome instances to run in parallel.
 # Rule of thumb: ~500 MB RAM per worker. 4 workers = ~2 GB.
-MAX_WORKERS = int(os.environ.get("MAX_WORKERS", 4))
+MAX_WORKERS = int(os.environ.get("MAX_WORKERS", 6))
+
+# Directory that holds the web console (web/index.html).
+WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 
 # Semaphore caps concurrent Chrome instances; threads above the limit
-# block here (queued) until a slot opens — no requests are dropped.
+# block here (queued) until a slot opens - no requests are dropped.
 _worker_sem = threading.Semaphore(MAX_WORKERS)
 _active_count = 0
 _queued_count = 0
@@ -61,21 +70,69 @@ def _ensure_display() -> Optional[subprocess.Popen]:
     return xvfb
 
 
+def _safe_web_path(url_path: str) -> Optional[str]:
+    """Map a URL path to a file under WEB_DIR, or None if invalid/missing."""
+    path = unquote(urlparse(url_path).path)
+    if path in ("", "/"):
+        path = "/index.html"
+    # Disallow absolute paths and parent traversal.
+    rel = path.lstrip("/").replace("\\", "/")
+    if not rel or ".." in rel.split("/"):
+        return None
+    full = os.path.normpath(os.path.join(WEB_DIR, rel))
+    web_root = os.path.normpath(WEB_DIR)
+    if not full.startswith(web_root + os.sep) and full != web_root:
+        return None
+    if not os.path.isfile(full):
+        return None
+    return full
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # suppress default access log noise
         print(f"[service] {self.address_string()} - {fmt % args}")
 
+    def _cors_headers(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
     def send_json(self, code: int, data: dict):
         body = json.dumps(data).encode()
         self.send_response(code)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self._cors_headers()
         self.end_headers()
         self.wfile.write(body)
 
+    def send_file(self, filepath: str, code: int = 200):
+        ctype = mimetypes.guess_type(filepath)[0] or "application/octet-stream"
+        if ctype.startswith("text/") or ctype in (
+            "application/javascript",
+            "application/json",
+        ):
+            if "charset" not in ctype:
+                ctype = f"{ctype}; charset=utf-8"
+        with open(filepath, "rb") as f:
+            body = f.read()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self._cors_headers()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors_headers()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_POST(self):
         if self.path != "/solve":
-            self.send_json(404, {"error": "not found — use POST /solve"})
+            self.send_json(404, {"error": "not found - use POST /solve"})
             return
 
         length = int(self.headers.get("Content-Length", 0))
@@ -99,10 +156,10 @@ class Handler(BaseHTTPRequestHandler):
 
         with _count_lock:
             _queued_count += 1
-        print(f"[service] queued — sitekey={sitekey!r} url={siteurl!r} "
+        print(f"[service] queued - sitekey={sitekey!r} url={siteurl!r} "
               f"(active={_active_count}/{MAX_WORKERS} queued={_queued_count})")
 
-        # Block until a worker slot is free — other threads keep running
+        # Block until a worker slot is free - other threads keep running
         _worker_sem.acquire()
 
         with _count_lock:
@@ -120,14 +177,23 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             elapsed = round(time.time() - t0, 2)
             print(f"[service] error after {elapsed}s: {exc}")
-            self.send_json(500, {"error": str(exc)})
+            err = str(exc)
+            if "timeout" in err.lower() or "timed out" in err.lower():
+                err = (
+                    f"{err}; hint: set caller HTTP timeout >= solve timeout + 30s "
+                    f"(got solve timeout={timeout}s)"
+                )
+            self.send_json(500, {"error": err})
         finally:
             with _count_lock:
                 _active_count -= 1
             _worker_sem.release()
 
     def do_GET(self):
-        if self.path == "/health":
+        parsed = urlparse(self.path)
+        path = parsed.path
+
+        if path == "/health":
             with _count_lock:
                 self.send_json(200, {
                     "status": "ok",
@@ -135,14 +201,24 @@ class Handler(BaseHTTPRequestHandler):
                     "active": _active_count,
                     "queued": _queued_count,
                 })
-        else:
-            self.send_json(404, {"error": "use POST /solve"})
+            return
+
+        # Serve web console and any static files under /web mapped at /
+        filepath = _safe_web_path(path)
+        if filepath:
+            self.send_file(filepath)
+            return
+
+        self.send_json(404, {"error": "use GET / for console, GET /health, or POST /solve"})
 
 
 if __name__ == "__main__":
     xvfb_proc = _ensure_display()
+    if not os.path.isdir(WEB_DIR):
+        print(f"[service] warning: web UI directory missing: {WEB_DIR}")
     server = ThreadedHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"[service] Turnstile solver service running on http://0.0.0.0:{PORT}")
+    print(f"[service] console UI: http://127.0.0.1:{PORT}/")
     print(f"[service] worker pool: {MAX_WORKERS} concurrent Chrome instances "
           f"(set MAX_WORKERS env var to change)")
     try:

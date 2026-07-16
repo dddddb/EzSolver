@@ -36,7 +36,7 @@ def request_token(sitekey: str, siteurl: str, timeout: int = 45) -> str:
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=timeout + 20) as resp:
+        with urllib.request.urlopen(req, timeout=timeout + 60) as resp:
             data = json.loads(resp.read())
     except urllib.error.HTTPError as e:
         data = json.loads(e.read())
